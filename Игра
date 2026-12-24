@@ -1,0 +1,71 @@
+.github/workflows/apk.yml
+name: APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      NDK_VERSION: 27.0.12077973
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: SDK и NDK
+        run: |
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> $GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Сборка проекта и поиск игры
+        run: |
+          test -f itf-setup.rs || { echo "::error::Нет itf-setup.rs в корне"; exit 1; }
+          rustc -O itf-setup.rs -o itf-setup
+          ./itf-setup
+          test -f game/index.html || { echo "::error::Игра не найдена. Загрузи полный HTML как «Игра html.txt»"; exit 1; }
+
+      - uses: Swatinem/rust-cache@v2
+      - uses: cargo-bins/cargo-binstall@main
+
+      - name: Tauri CLI
+        run: cargo binstall -y tauri-cli --version '^2' || cargo install tauri-cli --version '^2' --locked
+
+      - run: cargo tauri android init
+
+      - name: Сборка APK
+        run: cargo tauri android build --apk --target aarch64
+
+      - name: Подпись
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          mkdir -p out
+          keytool -genkeypair -keystore out/k.jks -alias k -keyalg RSA -keysize 2048 \
+            -validity 10000 -storepass 123456 -keypass 123456 -dname "CN=IT-Top Fighter"
+          APK=$(find src-tauri/gen/android -name '*.apk' | head -n1)
+          test -n "$APK" || { echo "::error::APK не найден"; exit 1; }
+          "$BT/zipalign" -f -p 4 "$APK" out/aligned.apk
+          "$BT/apksigner" sign --ks out/k.jks --ks-pass pass:123456 \
+            --out out/IT-Top-Fighter.apk out/aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IT-Top-Fighter-APK
+          path: out/IT-Top-Fighter.apk
+          if-no-files-found: error
