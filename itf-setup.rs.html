@@ -1,0 +1,862 @@
+<meta name='viewport' content='width=device-width, initial-scale=1'/>/* IT-Top Fighter · единый установщик проекта Rust/Tauri/Android */
+use std::{env, fs, path::PathBuf, process::Command};
+
+const WORKSPACE: &str = r###"[workspace]
+members = ["src-tauri"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+"###;
+
+const APP: &str = r###"[package]
+name = "it_top_fighter"
+version = "1.0.0"
+description = "IT-Top Fighter -- неоновый файтинг"
+authors = ["Leantech"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "it_top_fighter_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+flate2 = "1"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+env_logger = "0.11"
+"###;
+
+const MAIN: &str = r###"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+fn main() {
+    it_top_fighter_lib::run();
+}
+"###;
+
+const LIB: &str = r###"use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, State};
+
+const FILE: &str = "store.json";
+const TMP: &str = "store.json.tmp";
+
+struct Store { dir: PathBuf, map: BTreeMap<String, String> }
+type Shared = Mutex<Store>;
+
+fn key_ok(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 128
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+impl Store {
+    fn load(dir: PathBuf) -> Store {
+        let mut map = BTreeMap::new();
+        if let Ok(t) = fs::read_to_string(dir.join(FILE)) {
+            if let Ok(v) = serde_json::from_str::<BTreeMap<String, String>>(&t) { map = v; }
+        }
+        if map.is_empty() {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+                    let stem = match p.file_stem().and_then(|s| s.to_str()) { Some(s) => s.to_string(), None => continue };
+                    if stem == "store" || !key_ok(&stem) { continue; }
+                    if let Ok(t) = fs::read_to_string(&p) { map.insert(stem, t); let _ = fs::remove_file(&p); }
+                }
+            }
+        }
+        Store { dir, map }
+    }
+    fn save(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let j = serde_json::to_string(&self.map).map_err(|e| e.to_string())?;
+        let tmp = self.dir.join(TMP);
+        let dst = self.dir.join(FILE);
+        fs::write(&tmp, j.as_bytes()).map_err(|e| e.to_string())?;
+        if dst.exists() { let _ = fs::remove_file(&dst); }
+        fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn flush(app: &AppHandle) {
+    if let Some(s) = app.try_state::<Shared>() {
+        if let Ok(g) = s.lock() { if let Err(e) = g.save() { log::error!("flush: {e}"); } }
+    }
+}
+
+#[tauri::command]
+fn storage_snapshot(st: State<'_, Shared>) -> Result<BTreeMap<String, String>, String> {
+    Ok(st.lock().map_err(|_| "lock".to_string())?.map.clone())
+}
+
+#[tauri::command]
+fn storage_patch(st: State<'_, Shared>, entries: Option<BTreeMap<String, String>>, removed: Option<Vec<String>>) -> Result<usize, String> {
+    let mut g = st.lock().map_err(|_| "lock".to_string())?;
+    let mut n = 0;
+    if let Some(m) = entries { for (k, v) in m { if key_ok(&k) && v.len() <= 4_000_000 { g.map.insert(k, v); n += 1; } } }
+    if let Some(l) = removed { for k in l { if g.map.remove(&k).is_some() { n += 1; } } }
+    if n > 0 { g.save()?; }
+    Ok(n)
+}
+
+#[tauri::command]
+fn storage_set(st: State<'_, Shared>, key: String, value: String) -> Result<bool, String> {
+    if !key_ok(&key) { return Err("bad key".into()); }
+    let mut g = st.lock().map_err(|_| "lock".to_string())?;
+    g.map.insert(key, value); g.save()?; Ok(true)
+}
+
+#[tauri::command]
+fn storage_get(st: State<'_, Shared>, key: String) -> Result<Option<String>, String> {
+    Ok(st.lock().map_err(|_| "lock".to_string())?.map.get(&key).cloned())
+}
+
+#[tauri::command]
+fn storage_remove(st: State<'_, Shared>, key: String) -> Result<bool, String> {
+    let mut g = st.lock().map_err(|_| "lock".to_string())?;
+    let had = g.map.remove(&key).is_some();
+    if had { g.save()?; } Ok(had)
+}
+
+#[tauri::command]
+fn storage_clear(st: State<'_, Shared>) -> Result<bool, String> {
+    let mut g = st.lock().map_err(|_| "lock".to_string())?;
+    g.map.clear(); g.save()?; Ok(true)
+}
+
+#[tauri::command]
+fn storage_export(st: State<'_, Shared>) -> Result<String, String> {
+    serde_json::to_string_pretty(&st.lock().map_err(|_| "lock".to_string())?.map).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn storage_import(st: State<'_, Shared>, json: String) -> Result<usize, String> {
+    let inc: BTreeMap<String, String> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    let mut g = st.lock().map_err(|_| "lock".to_string())?;
+    let mut n = 0;
+    for (k, v) in inc { if key_ok(&k) { g.map.insert(k, v); n += 1; } }
+    g.save()?; Ok(n)
+}
+
+#[tauri::command]
+fn app_info(app: AppHandle) -> serde_json::Value {
+    let p = app.package_info();
+    let dir = app.path().app_data_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+    serde_json::json!({ "name": p.name, "version": p.version.to_string(),
+        "platform": std::env::consts::OS, "dataDir": dir, "debug": cfg!(debug_assertions) })
+}
+
+#[tauri::command]
+fn app_exit(app: AppHandle) { flush(&app); app.exit(0); }
+
+#[tauri::command]
+fn set_fullscreen(w: tauri::WebviewWindow, on: bool) -> Result<bool, String> {
+    w.set_fullscreen(on).map_err(|e| e.to_string())?; Ok(true)
+}
+
+#[tauri::command]
+fn log_line(level: Option<String>, message: String) {
+    match level.unwrap_or_else(|| "info".into()).as_str() {
+        "error" => log::error!("[ui] {message}"),
+        "warn" => log::warn!("[ui] {message}"),
+        _ => log::info!("[ui] {message}"),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    #[cfg(target_os = "android")]
+    android_logger::init_once(android_logger::Config::default()
+        .with_max_level(log::LevelFilter::Info).with_tag("ITTopFighter"));
+    #[cfg(not(target_os = "android"))]
+    { let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init(); }
+    std::panic::set_hook(Box::new(|i| log::error!("PANIC: {i}")));
+    log::info!("IT-Top Fighter: native shell start");
+
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            app_info, app_exit, set_fullscreen, log_line,
+            storage_snapshot, storage_patch, storage_get, storage_set,
+            storage_remove, storage_clear, storage_export, storage_import
+        ])
+        .setup(|app| {
+            let h = app.handle().clone();
+            let dir = h.path().app_data_dir().map_err(|e| e.to_string())?;
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let s = Store::load(dir);
+            let _ = s.save();
+            log::info!("store keys: {}", s.map.len());
+            app.manage(Mutex::new(s));
+            if let Some(w) = app.get_webview_window("main") { let _ = w.set_fullscreen(true); let _ = w.set_focus(); }
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::CloseRequested { .. } = e { flush(&w.app_handle()); }
+        })
+        .build(tauri::generate_context!())
+        .expect("IT-Top Fighter build failed")
+        .run(|app, e| match e {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => flush(app),
+            _ => {}
+        });
+}
+"###;
+
+const CONF: &str = r###"{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "IT-Top Fighter",
+  "version": "1.0.0",
+  "identifier": "com.ittop.fighter",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "label": "main", "title": "IT-Top Fighter", "width": 1280, "height": 720,
+        "minWidth": 360, "minHeight": 240, "center": true, "fullscreen": true,
+        "resizable": true, "decorations": true, "transparent": false, "visible": true, "focus": true }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Game",
+    "shortDescription": "Неоновый файтинг: 22 бойца и 23 арены",
+    "longDescription": "IT-Top Fighter -- файтинг с 22 бойцами, 23 аренами, двумя сюжетными кампаниями, скинами за достижения, комбо и процедурной музыкой. Прогресс хранится нативно на устройстве.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"],
+    "android": { "minSdkVersion": 24 }
+  }
+}
+"###;
+
+const CAP: &str = r###"{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Главное окно игры",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-close",
+    "core:app:allow-app-show",
+    "core:app:allow-app-hide"
+  ]
+}
+"###;
+
+const BUILD: &str = r###"use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const MARK: &str = "const TAU=Math.PI*2";
+
+fn main() {
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = m.parent().unwrap().to_path_buf();
+    let ui = root.join("ui");
+    let _ = fs::create_dir_all(&ui);
+    println!("cargo:rerun-if-changed=assets/bridge.js");
+    println!("cargo:rerun-if-changed=assets/fonts");
+    println!("cargo:rerun-if-env-changed=ITF_GAME_HTML");
+    match find(&root) {
+        Some(p) => {
+            println!("cargo:rerun-if-changed={}", p.display());
+            match assemble(&p, &ui, &m) {
+                Ok(n) => println!("cargo:warning=Game embedded: {} KB", n / 1024),
+                Err(e) => println!("cargo:warning=UI assembly failed: {e}"),
+            }
+        }
+        None => println!("cargo:warning=Game HTML not found: put it at game/index.html"),
+    }
+    if let Err(e) = icons(&m) { println!("cargo:warning=icons: {e}"); }
+    android(&m);
+    tauri_build::build();
+}
+
+fn find(root: &Path) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("ITF_GAME_HTML") {
+        let p = PathBuf::from(v);
+        if p.is_file() { return Some(p); }
+    }
+    for c in ["game/index.html", "game/game.html", "Игра html.txt", "game.html"] {
+        let p = root.join(c);
+        if p.is_file() {
+            if let Ok(t) = fs::read_to_string(&p) { if t.contains(MARK) { return Some(p); } }
+        }
+    }
+    None
+}
+
+fn b64(d: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity((d.len() + 2) / 3 * 4);
+    for c in d.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+        s.push(A[(n >> 18) as usize & 63] as char);
+        s.push(A[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+fn fonts(dir: &Path) -> Option<String> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut out = String::new();
+    let mut n = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("woff2") { continue; }
+        let stem = p.file_stem()?.to_str()?.to_string();
+        let mut it = stem.rsplitn(2, '-');
+        let w = it.next()?.to_string();
+        let f = it.next()?.to_string();
+        let fam = match f.as_str() {
+            "RussoOne" => "Russo One", "JetBrainsMono" => "JetBrains Mono", "Rubik" => "Rubik", _ => continue,
+        };
+        let bytes = fs::read(&p).ok()?;
+        out.push_str(&format!("@font-face{{font-family:'{fam}';font-style:normal;font-weight:{w};font-display:swap;src:url(data:font/woff2;base64,{}) format('woff2')}}\n", b64(&bytes)));
+        n += 1;
+    }
+    if n == 0 { None } else { Some(out) }
+}
+
+fn assemble(src: &Path, ui: &Path, m: &Path) -> Result<usize, String> {
+    let mut html = fs::read_to_string(src).map_err(|e| e.to_string())?;
+    if !html.contains(MARK) { return Err("no game script".into()); }
+    let mi = html.find(MARK).unwrap();
+    let open = html[..mi].rfind("<script>").ok_or("no script tag")?;
+    let close = html[mi..].find("</script>").ok_or("no script end")? + mi;
+    if html[open + 8..close].contains("</script") { return Err("script contains closing tag".into()); }
+    html.replace_range(open..open + 8, "<script type=\"text/plain\" id=\"itf-game-src\">");
+
+    let f = fonts(&m.join("assets/fonts"));
+    if f.is_some() {
+        let mut out = String::new();
+        let mut rest = html.as_str();
+        while let Some(i) = rest.find("<link") {
+            let j = match rest[i..].find('>') { Some(j) => i + j + 1, None => break };
+            let tag = &rest[i..j];
+            if !tag.contains("fonts.googleapis.com") && !tag.contains("fonts.gstatic.com") { out.push_str(&rest[..j]); }
+            rest = &rest[j..];
+        }
+        out.push_str(rest);
+        html = out;
+    }
+
+    let mut inj = String::from("<script>\n");
+    inj.push_str(include_str!("assets/bridge.js"));
+    inj.push_str("\n</script>\n");
+    if let Some(css) = f { inj.push_str("<style>\n"); inj.push_str(&css); inj.push_str("</style>\n"); }
+
+    let at = html.find("<meta charset").and_then(|i| html[i..].find('>').map(|j| i + j + 1))
+        .or_else(|| html.find("<head>").map(|i| i + 6)).ok_or("no head")?;
+    html.insert_str(at, &inj);
+    fs::create_dir_all(ui).map_err(|e| e.to_string())?;
+    fs::write(ui.join("index.html"), html.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(html.len())
+}
+
+fn crc(b: &[u8]) -> u32 {
+    let mut t = [0u32; 256];
+    for i in 0..256u32 { let mut c = i; for _ in 0..8 { c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 }; } t[i as usize] = c; }
+    let mut c = 0xFFFFFFFFu32;
+    for x in b { c = t[((c ^ *x as u32) & 0xFF) as usize] ^ (c >> 8); }
+    c ^ 0xFFFFFFFF
+}
+fn chunk(o: &mut Vec<u8>, k: &[u8; 4], d: &[u8]) {
+    o.extend_from_slice(&(d.len() as u32).to_be_bytes());
+    let mut b = Vec::new(); b.extend_from_slice(k); b.extend_from_slice(d);
+    o.extend_from_slice(&b); o.extend_from_slice(&crc(&b).to_be_bytes());
+}
+fn png(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(h * (w * 4 + 1));
+    for y in 0..h { raw.push(0); raw.extend_from_slice(&px[y * w * 4..(y + 1) * w * 4]); }
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(&raw).unwrap();
+    let z = e.finish().unwrap();
+    let mut o = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ih = Vec::new();
+    ih.extend_from_slice(&(w as u32).to_be_bytes());
+    ih.extend_from_slice(&(h as u32).to_be_bytes());
+    ih.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut o, b"IHDR", &ih); chunk(&mut o, b"IDAT", &z); chunk(&mut o, b"IEND", &[]);
+    o
+}
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn c01(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+fn inside(p: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let mut c = false; let n = p.len();
+    for i in 0..n {
+        let (xi, yi) = p[i]; let (xj, yj) = p[(i + n - 1) % n];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi + 1e-9) + xi { c = !c; }
+    }
+    c
+}
+fn icon(size: usize) -> Vec<u8> {
+    let s = size as f32;
+    let bolt = [(13.0, 2.0), (4.0, 14.0), (10.0, 14.0), (9.0, 22.0), (18.0, 10.0), (12.0, 10.0)];
+    let k = s * 0.60 / 24.0;
+    let ox = s * 0.5 - 11.0 * k; let oy = s * 0.5 - 12.0 * k;
+    let poly: Vec<(f32, f32)> = bolt.iter().map(|p| (ox + p.0 * k, oy + p.1 * k)).collect();
+    let r = s * 0.20;
+    let mut b = vec![0u8; size * size * 4];
+    for y in 0..size { for x in 0..size {
+        let fx = x as f32 + 0.5; let fy = y as f32 + 0.5;
+        let dx = (fx - s * 0.5).abs() - (s * 0.5 - r);
+        let dy = (fy - s * 0.5).abs() - (s * 0.5 - r);
+        let sd = dx.max(0.0).hypot(dy.max(0.0)) + dx.min(0.0).max(dy.min(0.0)) - r;
+        if sd > 0.0 { continue; }
+        let edge = c01(-sd / (s * 0.006));
+        let t = fy / s;
+        let mut cr = mix(11.0, 27.0, t); let mut cg = mix(7.0, 16.0, t); let mut cb = mix(34.0, 80.0, t);
+        let g1 = c01(1.0 - (fx - s * 0.24).hypot(fy - s * 0.22) / (s * 0.55));
+        cr += 255.0 * g1 * g1 * 0.30; cg += 46.0 * g1 * g1 * 0.30; cb += 138.0 * g1 * g1 * 0.30;
+        let g2 = c01(1.0 - (fx - s * 0.80).hypot(fy - s * 0.82) / (s * 0.55));
+        cr += 42.0 * g2 * g2 * 0.26; cg += 224.0 * g2 * g2 * 0.26; cb += 255.0 * g2 * g2 * 0.26;
+        if fy > s * 0.70 { let q = (fy - s * 0.70) / (s * 0.30); if ((q * 9.0).fract() - 0.5).abs() > 0.44 { cr += 40.0; cg += 22.0; cb += 92.0; } }
+        if y % 4 == 0 { cr *= 0.90; cg *= 0.90; cb *= 0.90; }
+        let h = c01(1.0 - (fx - s * 0.5).hypot(fy - s * 0.5) / (s * 0.34));
+        cr += 255.0 * h * h * 0.16; cg += 176.0 * h * h * 0.13; cb += 32.0 * h * h * 0.10;
+        if inside(&poly, fx, fy) {
+            let u = c01((fx - s * 0.28) / (s * 0.46)); let v = c01((fy - s * 0.22) / (s * 0.56));
+            let w = c01(u * 0.55 + v * 0.45);
+            let (r0, g0, b0) = if w < 0.5 { let q = w / 0.5; (255.0, mix(46.0, 176.0, q), mix(138.0, 32.0, q)) }
+                else { let q = (w - 0.5) / 0.5; (mix(255.0, 42.0, q), mix(176.0, 224.0, q), mix(32.0, 255.0, q)) };
+            cr = r0; cg = g0; cb = b0;
+        }
+        if sd > -s * 0.018 { let q = c01((sd + s * 0.018) / (s * 0.018));
+            cr = mix(cr, 255.0, q * 0.75); cg = mix(cg, 46.0, q * 0.55); cb = mix(cb, 138.0, q * 0.55); }
+        let i = (y * size + x) * 4;
+        b[i] = (c01(cr / 255.0) * 255.0) as u8;
+        b[i + 1] = (c01(cg / 255.0) * 255.0) as u8;
+        b[i + 2] = (c01(cb / 255.0) * 255.0) as u8;
+        b[i + 3] = (edge * 255.0) as u8;
+    } }
+    b
+}
+fn icons(m: &Path) -> Result<(), String> {
+    let d = m.join("icons");
+    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let mut p256 = Vec::new();
+    for (n, s) in [("icon.png", 1024usize), ("32x32.png", 32), ("128x128.png", 128), ("128x128@2x.png", 256)] {
+        let p = d.join(n);
+        if p.is_file() { continue; }
+        let data = png(s, s, &icon(s));
+        if s == 256 { p256 = data.clone(); }
+        fs::write(&p, &data).map_err(|e| e.to_string())?;
+    }
+    let ico = d.join("icon.ico");
+    if !ico.is_file() {
+        if p256.is_empty() { p256 = png(256, 256, &icon(256)); }
+        let mut v = vec![0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&32u16.to_le_bytes());
+        v.extend_from_slice(&(p256.len() as u32).to_le_bytes());
+        v.extend_from_slice(&22u32.to_le_bytes());
+        v.extend_from_slice(&p256);
+        fs::write(&ico, v).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn android(m: &Path) {
+    let p = m.join("gen/android/app/src/main/AndroidManifest.xml");
+    if !p.is_file() { return; }
+    println!("cargo:rerun-if-changed={}", p.display());
+    let Ok(mut x) = fs::read_to_string(&p) else { return };
+    if x.contains("data-itf-patched") { return; }
+    if !x.contains("android.permission.VIBRATE") {
+        x = x.replace("<application", "<uses-permission android:name=\"android.permission.VIBRATE\" />\n    <application");
+    }
+    if let Some(i) = x.find("<application") {
+        let j = x[i..].find('>').map(|k| i + k).unwrap_or(i);
+        let mut t = x[i..j].to_string();
+        for (k, v) in [("android:hardwareAccelerated", "true"), ("android:largeHeap", "true"), ("data-itf-patched", "1")] {
+            if !t.contains(k) { t.push_str(&format!(" {k}=\"{v}\"")); }
+        }
+        x.replace_range(i..j, &t);
+    }
+    if let Some(i) = x.find("<activity") {
+        let j = x[i..].find('>').map(|k| i + k).unwrap_or(i);
+        let mut t = x[i..j].to_string();
+        if !t.contains("android:screenOrientation") { t.push_str(" android:screenOrientation=\"sensorLandscape\""); }
+        if !t.contains("android:configChanges") {
+            t.push_str(" android:configChanges=\"orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize|density\"");
+        }
+        x.replace_range(i..j, &t);
+    }
+    let _ = fs::write(&p, x);
+}
+"###;
+
+const BRIDGE: &str = r###"/* IT-Top Fighter · нативный мост + совместимость WebView (ES5) */
+(function(){
+'use strict';
+var W=window,D=document,R=D.documentElement;R.style.background='#08061a';
+var UA='';try{UA=navigator.userAgent||''}catch(e){}
+var ANDROID=/Android/i.test(UA),invoke=null;
+try{if(W.__TAURI__&&W.__TAURI__.core&&W.__TAURI__.core.invoke)invoke=W.__TAURI__.core.invoke;
+else if(W.__TAURI_INTERNALS__&&W.__TAURI_INTERNALS__.invoke)invoke=W.__TAURI_INTERNALS__.invoke}catch(e){}
+var NATIVE=!!invoke,WV=NATIVE||/;\s?wv\)/.test(UA);
+var PROTO='';try{PROTO=location.protocol||''}catch(e){}
+var realDPR=1;try{realDPR=W.devicePixelRatio||1}catch(e){}
+function call(c,a){if(!invoke)return Promise.reject('no-native');try{return Promise.resolve(invoke(c,a||{}))}catch(e){return Promise.reject(e)}}
+function log(l,m){call('log_line',{level:l,message:String(m)}).catch(function(){})}
+var mem={},lsOK=false,LS=null;
+try{LS=W.localStorage;var k='__itf'+Date.now();LS.setItem(k,'1');LS.removeItem(k);lsOK=true}catch(e){lsOK=false}
+if(!lsOK){LS={getItem:function(k){return Object.prototype.hasOwnProperty.call(mem,k)?mem[k]:null},
+setItem:function(k,v){mem[k]=String(v);queue(k,String(v))},removeItem:function(k){delete mem[k];drop(k)},
+clear:function(){mem={};wipe()},key:function(i){return Object.keys(mem)[i]||null},
+get length(){return Object.keys(mem).length}};
+try{Object.defineProperty(W,'localStorage',{configurable:true,value:LS})}catch(e){}}
+var pend={},gone=[],tm=0;
+function queue(k,v){if(!NATIVE)return;pend[k]=v;sched()}
+function drop(k){if(!NATIVE)return;delete pend[k];if(gone.indexOf(k)<0)gone.push(k);sched()}
+function wipe(){if(!NATIVE)return;pend={};gone=['*'];sched()}
+function sched(){if(!tm)tm=setTimeout(flush,140)}
+function flush(){if(tm){clearTimeout(tm);tm=0}if(!NATIVE)return Promise.resolve(0);
+var e=pend,r=gone;pend={};gone=[];
+if(r.indexOf('*')>=0)return call('storage_clear').then(function(){return Object.keys(e).length?call('storage_patch',{entries:e,removed:[]}):0}).catch(function(x){log('error','store: '+x)});
+if(!Object.keys(e).length&&!r.length)return Promise.resolve(0);
+return call('storage_patch',{entries:e,removed:r}).catch(function(x){log('error','store: '+x)})}
+if(lsOK&&NATIVE){try{var P=W.Storage&&W.Storage.prototype;if(P){var oS=P.setItem,oD=P.removeItem,oC=P.clear;
+P.setItem=function(k,v){oS.call(this,k,v);if(this===W.localStorage)queue(String(k),String(v))};
+P.removeItem=function(k){oD.call(this,k);if(this===W.localStorage)drop(String(k))};
+P.clear=function(){oC.call(this);if(this===W.localStorage)wipe()}}}catch(e){}}
+function rd(k){try{return LS.getItem(k)}catch(e){return null}}
+function wr(k,v){try{LS.setItem(k,v)}catch(e){mem[k]=String(v)}}
+var qs='';try{qs=(location.search||'')+' '+(location.hash||'')}catch(e){}
+var low=false;try{low=(navigator.deviceMemory||8)<=2}catch(e){}
+var SAFE=/[?&#]safe=1/.test(qs)?true:/[?&#]safe=0/.test(qs)?false:(rd('itf5_safe')==='1'||WV||low);
+var cap=SAFE?1:Math.min(realDPR,2);
+try{Object.defineProperty(W,'devicePixelRatio',{configurable:true,get:function(){return cap}})}catch(e){}
+function tune(){if(!SAFE)return;if(rd('itf5_safe_cfg')==='3'&&!/[?&#]safe=1/.test(qs))return;
+var s={};try{s=JSON.parse(rd('itf5_set')||'{}')||{}}catch(e){s={}}
+var p={res:'900',scale:.8,part:.6,fx:.5,cap:320,thr:28,glow:0,shad:0,aa:0,auto:1,bake:1,par:0,crt:0,vig:1,fps:60,fpsm:0};
+for(var k in p)s[k]=p[k];
+var d={touch:'auto',stick:1,ts:1,to:.92,left:0,hap:1,mus:.7,sfx:.85,seqMode:'both',seq:420,seqHud:1,tw:1,shake:1,slow:1,dist:1};
+for(var k2 in d)if(!Object.prototype.hasOwnProperty.call(s,k2))s[k2]=d[k2];
+wr('itf5_set',JSON.stringify(s));wr('itf5_safe_cfg','3')}
+if(!W.performance)W.performance={};
+if(!W.performance.now)W.performance.now=function(){return Date.now()};
+if(!W.requestAnimationFrame){var lt=0;W.requestAnimationFrame=function(cb){var t=Date.now(),d=Math.max(0,16-(t-lt));lt=t+d;return setTimeout(function(){cb(lt)},d)};W.cancelAnimationFrame=function(i){clearTimeout(i)}}
+if(!W.matchMedia)W.matchMedia=function(q){return{matches:/pointer:coarse/.test(q)&&('ontouchstart'in W),media:q,addListener:function(){},removeListener:function(){},addEventListener:function(){},removeEventListener:function(){}}};
+if(!Object.assign)Object.assign=function(t){for(var i=1;i<arguments.length;i++){var s=arguments[i];if(s)for(var k in s)if(Object.prototype.hasOwnProperty.call(s,k))t[k]=s[k]}return t};
+if(!Array.from)Array.from=function(a,f){var o=[],n=a&&a.length||0;for(var i=0;i<n;i++)o.push(f?f(a[i],i):a[i]);return o};
+if(!Array.prototype.includes)Array.prototype.includes=function(v){return this.indexOf(v)>=0};
+if(!String.prototype.padStart)String.prototype.padStart=function(n,p){var s=String(this);p=String(p===undefined?' ':p);while(s.length<n)s=p.slice(0,n-s.length)+s;return s};
+if(!Object.entries)Object.entries=function(o){var r=[];for(var k in o)if(Object.prototype.hasOwnProperty.call(o,k))r.push([k,o[k]]);return r};
+if(W.Element&&!Element.prototype.matches)Element.prototype.matches=Element.prototype.msMatchesSelector||Element.prototype.webkitMatchesSelector||function(){return false};
+if(W.Element&&!Element.prototype.closest)Element.prototype.closest=function(s){var e=this;while(e&&e.nodeType===1){if(e.matches(s))return e;e=e.parentElement}return null};
+if(W.NodeList&&!NodeList.prototype.forEach)NodeList.prototype.forEach=function(f,c){for(var i=0;i<this.length;i++)f.call(c,this[i],i,this)};
+if(W.Element&&!Element.prototype.setPointerCapture){Element.prototype.setPointerCapture=function(){};Element.prototype.releasePointerCapture=function(){}}
+if(!navigator.vibrate){try{navigator.vibrate=function(){return true}}catch(e){}}
+try{var tc=D.createElement('canvas').getContext('2d');
+if(tc&&!tc.ellipse)W.CanvasRenderingContext2D.prototype.ellipse=function(x,y,rx,ry,ro,a0,a1,cc){this.save();this.translate(x,y);this.rotate(ro||0);this.scale(rx||1,ry||1);this.arc(0,0,1,a0,a1,!!cc);this.restore()}}catch(e){}
+if(!W.PointerEvent){
+var caps={},touched=0;
+var fire=function(type,tgt,x,y,id,kind,orig){var ev=null;
+try{ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,screenX:x,screenY:y,button:0,buttons:type==='pointerup'?0:1})}
+catch(e){try{ev=D.createEvent('MouseEvents');ev.initMouseEvent(type,true,true,W,0,x,y,x,y,false,false,false,false,0,null)}catch(z){}}
+if(!ev)return;
+[['pointerId',id],['pointerType',kind],['isPrimary',true]].forEach(function(p){
+try{Object.defineProperty(ev,p[0],{value:p[1],configurable:true})}catch(e){try{ev[p[0]]=p[1]}catch(z){}}});
+try{(tgt||D.body).dispatchEvent(ev)}catch(e){}
+if(orig&&ev.defaultPrevented){try{orig.preventDefault()}catch(e){}}};
+var at=function(x,y,f){var e=null;try{e=D.elementFromPoint(x,y)}catch(z){}return e||f||D.body};
+D.addEventListener('touchstart',function(e){touched=Date.now();
+for(var i=0;i<e.changedTouches.length;i++){var t=e.changedTouches[i],id=t.identifier+2,el=at(t.clientX,t.clientY,t.target);caps[id]=el;fire('pointerdown',el,t.clientX,t.clientY,id,'touch',e)}},{passive:false});
+D.addEventListener('touchmove',function(e){for(var i=0;i<e.changedTouches.length;i++){var t=e.changedTouches[i],id=t.identifier+2;
+fire('pointermove',caps[id]||at(t.clientX,t.clientY,t.target),t.clientX,t.clientY,id,'touch',e)}},{passive:false});
+var up=function(ty){return function(e){for(var i=0;i<e.changedTouches.length;i++){var t=e.changedTouches[i],id=t.identifier+2;
+fire(ty,caps[id]||at(t.clientX,t.clientY,t.target),t.clientX,t.clientY,id,'touch',e);delete caps[id]}}};
+D.addEventListener('touchend',up('pointerup'),{passive:false});
+D.addEventListener('touchcancel',up('pointercancel'),{passive:false});
+var md=false;
+D.addEventListener('mousedown',function(e){if(Date.now()-touched<900)return;md=true;caps[1]=e.target;fire('pointerdown',e.target,e.clientX,e.clientY,1,'mouse',e)},false);
+D.addEventListener('mousemove',function(e){if(Date.now()-touched<900||!md)return;fire('pointermove',caps[1]||e.target,e.clientX,e.clientY,1,'mouse',e)},false);
+D.addEventListener('mouseup',function(e){if(Date.now()-touched<900||!md)return;md=false;fire('pointerup',caps[1]||e.target,e.clientX,e.clientY,1,'mouse',e);delete caps[1]},false);}
+function style(css,host){var s=D.createElement('style');s.appendChild(D.createTextNode(css));(host||D.head||R).appendChild(s);return s}
+style('html,body{background:#08061a;color:#f7efdc}#bg,#vig,#scan,#tl,#stWrap,#stBars{top:0;left:0;right:0;bottom:0}'+
+'.card,.acard,.skinCard,.hbox,.sbox,.mc,.apic,.achSeg,.mvRow,.linkCard,.fact,.idcard,.chp,.dos,.triCell,.seqChain{background:rgba(21,15,58,.62)}'+
+'.pan{background:#1b1450}.ov{background:rgba(6,4,16,.9)}#top{background:rgba(10,7,28,.95)}#game,#stCv{background:#08061a}');
+var sup=null;try{sup=W.CSS&&CSS.supports?CSS.supports.bind(CSS):null}catch(e){}
+var ok=function(p,v){if(!sup)return false;try{return sup(p,v)}catch(e){return false}};
+if(!ok('width','clamp(1px,2vw,3px)'))style('.logo .a{font-size:44px}.logo .b{font-size:62px}.pan h2{font-size:28px}.shead h2{font-size:26px}.dos h3{font-size:28px}.vsm .vs{font-size:68px}.vbk{font-size:26px}#title{padding:14px 16px 150px}#dlg{width:560px;bottom:70px}');
+if(!ok('color','color-mix(in srgb, red 50%, blue)'))style('.styleChip,.skinChip,.look i,.chips i,.dlook i{background:rgba(122,31,208,.16)}.quoteLine,.pull,.vline,.quoteRow,.storyChip{background:rgba(122,31,208,.12)}.card .cta button,.skinBtn{background:rgba(122,31,208,.22);color:#f7efdc}.card .cta button.pick{background:#7a45e6;color:#08061a}.achChip.on,.campTab.on{background:#8a5406;color:#fff}');
+if(!ok('inset','0px'))style('#bg,#vig,#scan{position:fixed}#tl,#stWrap,#stBars{position:absolute}');
+var errs=[];
+function note(m){if(m&&errs.length<12){errs.push(String(m));log('error',String(m))}}
+W.addEventListener('error',function(e){note((e&&e.message||'error')+(e&&e.lineno?' :'+e.lineno:''))},true);
+W.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;note('promise: '+(r&&r.message||r))});
+function panel(reason){if(D.getElementById('itfBoot'))return;
+var rows=[['ОБОЛОЧКА',NATIVE?'TAURI / RUST':'БРАУЗЕР'],['ANDROID',ANDROID?'ДА':'НЕТ'],['РЕЖИМ',SAFE?'БЕЗОПАСНЫЙ':'ОБЫЧНЫЙ'],
+['DPR',realDPR+' → '+cap],['ХРАНИЛИЩЕ',NATIVE?'RUST + КЭШ':(lsOK?'LOCALSTORAGE':'ПАМЯТЬ')],
+['POINTER EVENTS',W.PointerEvent?'ЕСТЬ':'ЭМУЛЯЦИЯ'],['ES6',(W.Set&&W.Map&&W.Promise)?'OK':'НЕТ']];
+var b=D.createElement('div');b.id='itfBoot';
+b.style.cssText='position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;background:#08061a;color:#f7efdc;font:14px/1.6 system-ui,Roboto,sans-serif;padding:22px;overflow:auto;-webkit-overflow-scrolling:touch';
+var h='<div style="max-width:640px;margin:0 auto"><div style="font:11px system-ui;letter-spacing:5px;color:#2ae0ff">IT-TOP FIGHTER · ЗАПУСК</div>'+
+'<div style="font:700 26px system-ui;margin:8px 0 4px;color:#ff2e8a">ИГРА НЕ ПОДНЯЛАСЬ</div>'+
+'<div style="color:#a99fdd;margin-bottom:16px">'+reason+'</div><div style="border:1px solid #3d2b96;border-radius:12px;overflow:hidden;background:#150f3a">';
+rows.forEach(function(r){h+='<div style="display:flex;justify-content:space-between;gap:12px;padding:8px 13px;border-bottom:1px solid #241c5e"><span style="color:#7d74b8;font-size:11px;letter-spacing:1.2px">'+r[0]+'</span><b>'+r[1]+'</b></div>'});
+h+='</div>';
+if(errs.length)h+='<div style="margin-top:14px;border:1px solid #6b2020;border-radius:12px;background:#28080e;padding:11px 13px;color:#ffb0a4;font:12px/1.55 monospace;word-break:break-word"><b style="color:#ff4757">ОШИБКИ</b><br>'+errs.join('<br>')+'</div>';
+h+='<div style="display:flex;flex-wrap:wrap;gap:9px;margin-top:18px">'+
+'<button id="itfSafe" style="flex:1;min-width:180px;padding:14px;border-radius:12px;border:1px solid #ff5ca8;background:linear-gradient(100deg,#c4145f,#7a1fd0);color:#fff;font:600 14px system-ui">БЕЗОПАСНЫЙ РЕЖИМ</button>'+
+'<button id="itfNorm" style="flex:1;min-width:180px;padding:14px;border-radius:12px;border:1px solid #2ae0ff;background:rgba(42,224,255,.1);color:#2ae0ff;font:600 14px system-ui">ОБЫЧНЫЙ РЕЖИМ</button>'+
+'<button id="itfAgain" style="flex:1;min-width:180px;padding:14px;border-radius:12px;border:1px solid #3d2b96;background:#150f3a;color:#a99fdd;font:600 14px system-ui">ПЕРЕЗАПУСК</button></div>'+
+'<div style="margin-top:14px;color:#7d74b8;font-size:12px">Безопасный режим: плотность пикселей 1×, без размытия и фильтров, умеренные частицы.</div></div>';
+b.innerHTML=h;D.body.appendChild(b);
+var go=function(v){wr('itf5_safe',v);wr('itf5_safe_cfg','0');flush();setTimeout(function(){location.reload()},180)};
+D.getElementById('itfSafe').onclick=function(){go('1')};
+D.getElementById('itfNorm').onclick=function(){go('0')};
+D.getElementById('itfAgain').onclick=function(){location.reload()}}
+function freeHidden(){[['storyScr','stCv'],['fightScr','game']].forEach(function(p){
+var s=D.getElementById(p[0]),c=D.getElementById(p[1]);
+if(s&&c&&s.className.indexOf('hide')>=0&&c.width>8){c.width=8;c.height=8}})}
+var wake=null;
+function awake(){try{if(navigator.wakeLock&&navigator.wakeLock.request)navigator.wakeLock.request('screen').then(function(s){wake=s}).catch(function(){})}catch(e){}}
+function chrome(){if(!NATIVE)return;call('set_fullscreen',{on:true}).catch(function(){});
+var mk=function(host){if(!host||host.querySelector('[data-itf-exit]'))return;
+var b=D.createElement('button');b.type='button';b.setAttribute('data-itf-exit','1');b.className='btn bg2';
+b.innerHTML='<span>ВЫХОД ИЗ ИГРЫ</span>';
+b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();flush();setTimeout(function(){call('app_exit')},120)});
+host.appendChild(b)};
+mk(D.querySelector('#pauseOv .pbtn'));mk(D.querySelector('#title .menu'));
+try{history.replaceState({itf:1},'');history.pushState({itf:2},'');
+W.addEventListener('popstate',function(){history.pushState({itf:2},'');
+var vis=function(id){var e=D.getElementById(id);return e&&e.className.indexOf('hide')<0};
+if(vis('fightScr')){var p=D.getElementById('btnPause');if(p)p.click();return}
+if(!vis('title')){var l=D.getElementById('logo');if(l)l.click();return}
+flush();setTimeout(function(){call('app_exit')},120)})}catch(e){}}
+function ready(fn){if(D.readyState==='loading')D.addEventListener('DOMContentLoaded',fn);else fn()}
+function restore(){if(!NATIVE)return Promise.resolve();
+return call('storage_snapshot').then(function(map){if(!map)return;var only={};
+try{for(var i=0;i<LS.length;i++){var k=LS.key(i);if(k&&!Object.prototype.hasOwnProperty.call(map,k))only[k]=LS.getItem(k)}}catch(e){}
+for(var key in map)wr(key,map[key]);
+if(Object.keys(only).length)return call('storage_patch',{entries:only,removed:[]})}).catch(function(e){note('Хранилище Rust недоступно: '+e)})}
+function runGame(){var src=D.getElementById('itf-game-src');
+if(!src){panel('В сборке нет игрового кода. Положи HTML игры в game/index.html и пересобери проект.');return}
+var s=D.createElement('script');s.textContent=src.textContent;D.body.appendChild(s);
+setTimeout(function(){var cards=D.getElementById('cards'),bg='';
+try{bg=getComputedStyle(D.body).backgroundColor}catch(e){}
+var white=/rgba\(0, 0, 0, 0\)|rgb\(255, 255, 255\)|transparent/.test(bg);
+if(!(W.Set&&W.Map&&W.Promise))panel('WebView не поддерживает ES6. Обнови Android System WebView.');
+else if(!cards||cards.children.length===0||white)panel('Игровой скрипт не выполнился -- интерфейс не построен.');
+else chrome()},2800)}
+ready(function(){D.body.style.background='#08061a';
+var css='',gapOK=true;
+try{var d=D.createElement('div');d.style.cssText='position:absolute;left:-9999px;top:0;display:flex;gap:10px';
+var a=D.createElement('i'),b=D.createElement('i');a.style.cssText=b.style.cssText='width:10px;height:10px';
+d.appendChild(a);d.appendChild(b);D.body.appendChild(d);
+gapOK=(b.getBoundingClientRect().left-a.getBoundingClientRect().left)>=19;D.body.removeChild(d)}catch(e){}
+if(!gapOK)css+='.menu>.btn+.btn{margin-top:8px}.pbtn>.btn{margin:5px}.hgrid>*,.sgrid>*,.mgrid>*{margin:6px 0}.stateRow>*{margin:4px}.cta>button+button{margin-left:6px}.achChips>*,.mchips>*{margin-right:6px}.look>i,.chips>i,.dlook>i{margin:2px 3px 2px 0}';
+if(SAFE)css+='#top,.ov,#dlg,.pan{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}'+
+'#top{background:rgba(10,7,28,.97)!important}.ov{background:rgba(6,4,16,.94)!important}'+
+'#logo svg,.radar,.logo .b,.card,.acard,.tb,.btn{filter:none!important}'+
+'.logo .b{background:none!important;-webkit-background-clip:border-box!important;background-clip:border-box!important;color:#ffb020!important}#scan{display:none!important}';
+css+='body{-webkit-touch-callout:none;overscroll-behavior:none}';
+style(css,D.body);
+var sg=D.querySelector('#setOv .sgrid');
+if(sg){var bx=D.createElement('div');bx.className='sbox w';bx.style.borderColor='#1d5a6b';
+bx.innerHTML='<h4 style="color:#2ae0ff">ПРИЛОЖЕНИЕ</h4><div class="srow"><label>Совместимость</label><div class="tg" id="itfMode"><button type="button" data-v="1">БЕЗОПАСНЫЙ</button><button type="button" data-v="0">ОБЫЧНЫЙ</button></div></div><div class="note" id="itfInfo">--</div>';
+sg.insertBefore(bx,sg.firstChild);
+var bs=bx.querySelectorAll('#itfMode button');
+for(var i=0;i<bs.length;i++)(function(bt){if(bt.getAttribute('data-v')===(SAFE?'1':'0'))bt.className='on';
+bt.addEventListener('click',function(){wr('itf5_safe',bt.getAttribute('data-v'));wr('itf5_safe_cfg','0');flush();setTimeout(function(){location.reload()},180)})})(bs[i]);
+call('app_info').then(function(inf){bx.querySelector('#itfInfo').innerHTML='Оболочка: <b>'+(NATIVE?'Tauri / Rust':'браузер')+'</b> · версия <b>'+(inf.version||'--')+'</b> · DPR <b>'+realDPR+' → '+cap+'</b><br>Прогресс пишется в изолированное хранилище приложения.'}).catch(function(){
+bx.querySelector('#itfInfo').innerHTML='Оболочка: <b>браузер</b> · прогресс в localStorage · DPR <b>'+realDPR+' → '+cap+'</b>'})}
+D.addEventListener('contextmenu',function(e){e.preventDefault()},{passive:false});
+D.addEventListener('gesturestart',function(e){e.preventDefault()},{passive:false});
+D.addEventListener('dblclick',function(e){e.preventDefault()},{passive:false});
+W.addEventListener('pointerdown',awake,{passive:true});
+W.addEventListener('pagehide',function(){flush()});
+D.addEventListener('visibilitychange',function(){if(D.hidden){flush();try{if(wake&&wake.release)wake.release()}catch(e){}wake=null}else awake()});
+freeHidden();
+try{var mo=new MutationObserver(freeHidden);['storyScr','fightScr'].forEach(function(id){var e=D.getElementById(id);if(e)mo.observe(e,{attributes:true,attributeFilter:['class']})})}catch(e){}
+setInterval(freeHidden,1500);
+restore().then(function(){tune();runGame()},function(){tune();runGame()})});
+})();
+"###;
+
+const BOOT: &str = r###"<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#08061a"><title>IT-Top Fighter -- подготовка сборки</title><style>
+html,body{min-height:100%;margin:0;background:#08061a;color:#f7efdc;font:15px/1.65 system-ui,Roboto,sans-serif}
+body{display:flex;align-items:center;justify-content:center;padding:28px 18px;background:radial-gradient(ellipse at 18% 8%,rgba(255,46,138,.2),transparent 58%),radial-gradient(ellipse at 84% 88%,rgba(42,224,255,.18),transparent 56%),linear-gradient(170deg,#0b0722,#150f3a 55%,#0a0620)}
+.w{width:min(720px,100%)}.k{font:11px system-ui;letter-spacing:6px;color:#2ae0ff}
+h1{font:800 clamp(34px,7vw,60px)/.95 system-ui;margin:8px 0 4px}
+h1 span{background:linear-gradient(95deg,#ff2e8a 4%,#ffb020 46%,#2ae0ff 96%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.b{display:inline-block;margin:10px 0 18px;padding:5px 14px;border:1px solid #ffb020;border-radius:7px;font:11px system-ui;letter-spacing:3px;color:#ffb020;transform:rotate(-1.6deg)}
+.c{border:1px solid #3d2b96;border-radius:16px;background:rgba(21,15,58,.72);padding:18px 20px;margin-bottom:14px}
+.c h2{font:600 13px system-ui;letter-spacing:2.4px;color:#2ae0ff;margin:0 0 10px}
+p{color:#a99fdd;font-size:14px;margin:0 0 8px}p b{color:#f7efdc}
+pre{margin:9px 0 0;padding:12px 14px;border-radius:11px;border:1px solid #2f2470;background:#0c0824;color:#9dff6a;font:12.5px ui-monospace,Consolas,monospace;overflow-x:auto}
+.path{color:#ffb020}
+</style></head><body><div class="w">
+<div class="k">TAURI 2 · RUST · ANDROID</div><h1>IT-top <span>FIGHTER</span></h1>
+<div class="b">СБОРКА ЕЩЁ НЕ СОДЕРЖИТ ИГРУ</div>
+<div class="c"><h2>ЧТО ПРОИЗОШЛО</h2><p>Нативная оболочка собрана, но файл игры не найден, поэтому <b>ui/index.html</b> не был сгенерирован. Положи оригинальный HTML игры в проект -- сборщик встроит его автоматически при следующем <b>cargo build</b>.</p></div>
+<div class="c"><h2>КАК ДОБАВИТЬ ИГРУ</h2><p>Сохрани полный HTML игры как <span class="path">game/index.html</span> (UTF-8, без изменений) и пересобери:</p>
+<pre>cargo tauri android build --apk</pre>
+<p style="margin-top:10px">Поиск идёт по путям: <span class="path">game/index.html</span>, <span class="path">game/game.html</span>, <span class="path">Игра html.txt</span>, либо по переменной <b>ITF_GAME_HTML</b>.</p></div>
+</div></body></html>
+"###;
+
+const README: &str = r###"# IT-Top Fighter -- Rust / Tauri 2 / Android
+
+Проект создан единым установщиком `itf-setup.rs`.
+
+## Состав
+- `src-tauri/src/lib.rs` -- нативное хранилище (атомарная запись, миграция старой схемы), fullscreen, выход, логи.
+- `src-tauri/build.rs` -- встраивает HTML игры в `ui/index.html`, генерирует иконки, патчит Android-манифест.
+- `src-tauri/assets/bridge.js` -- мост localStorage → Rust, полифилы WebView, безопасный режим, защита от белого экрана.
+- `game/index.html` -- исходник игры (единственный источник контента).
+
+## Сборка
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+cargo install tauri-cli --version "^2" --locked
+export ANDROID_HOME="$HOME/Android/Sdk"
+export NDK_HOME="$ANDROID_HOME/ndk/<версия>"
+cargo tauri android init
+cargo tauri android build --apk
+```
+
+APK: `src-tauri/gen/android/app/build/outputs/apk/universal/release/`
+
+Подпись:
+```bash
+keytool -genkey -v -keystore ittop.keystore -alias ittop -keyalg RSA -keysize 2048 -validity 10000
+$ANDROID_HOME/build-tools/34.0.0/zipalign -p 4 app-universal-release-unsigned.apk aligned.apk
+$ANDROID_HOME/build-tools/34.0.0/apksigner sign --ks ittop.keystore --out IT-Top-Fighter.apk aligned.apk
+```
+
+## Офлайн-шрифты (необязательно)
+Положи в `src-tauri/assets/fonts/`: `RussoOne-400.woff2`, `Rubik-400.woff2`, `Rubik-500.woff2`,
+`Rubik-700.woff2`, `JetBrainsMono-500.woff2` -- сборщик вшьёт их в HTML и уберёт сетевые ссылки.
+
+## Логи
+```bash
+adb logcat -s ITTopFighter
+```
+"###;
+
+const IGNORE: &str = r###"/target
+/src-tauri/target
+/src-tauri/gen/android/.gradle
+/src-tauri/gen/android/build
+/src-tauri/gen/android/app/build
+/src-tauri/gen/android/local.properties
+/src-tauri/icons
+*.keystore
+*.apk
+*.aab
+.DS_Store
+"###;
+
+fn write(root: &PathBuf, rel: &str, data: &str) {
+    let p = root.join(rel);
+    if let Some(d) = p.parent() { let _ = fs::create_dir_all(d); }
+    match fs::write(&p, data) {
+        Ok(_) => println!("  + {}", rel),
+        Err(e) => { eprintln!("  ! {} : {}", rel, e); std::process::exit(1); }
+    }
+}
+
+fn run(cmd: &str, args: &[&str]) -> bool {
+    println!("\n> {} {}", cmd, args.join(" "));
+    match Command::new(cmd).args(args).status() {
+        Ok(s) => s.success(),
+        Err(e) => { eprintln!("  command failed: {}", e); false }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let root = env::current_dir().expect("current_dir");
+    println!("IT-Top Fighter :: project setup");
+    println!("dir: {}\n", root.display());
+
+    let mut game: Option<PathBuf> = None;
+    for a in &args {
+        if a.starts_with("--") { continue; }
+        let p = PathBuf::from(a);
+        if p.is_file() { game = Some(p); break; }
+    }
+    if game.is_none() {
+        for c in ["game/index.html", "game/game.html", "Игра html.txt", "game.html", "index.html"] {
+            let p = root.join(c);
+            if p.is_file() {
+                if let Ok(t) = fs::read_to_string(&p) {
+                    if t.contains("const TAU=Math.PI*2") { game = Some(p); break; }
+                }
+            }
+        }
+    }
+
+    for (rel, data) in [
+        ("Cargo.toml", WORKSPACE),
+        ("src-tauri/Cargo.toml", APP),
+        ("src-tauri/build.rs", BUILD),
+        ("src-tauri/tauri.conf.json", CONF),
+        ("src-tauri/capabilities/default.json", CAP),
+        ("src-tauri/src/main.rs", MAIN),
+        ("src-tauri/src/lib.rs", LIB),
+        ("src-tauri/assets/bridge.js", BRIDGE),
+        ("ui/index.html", BOOT),
+        ("README.md", README),
+        (".gitignore", IGNORE),
+    ] { write(&root, rel, data); }
+
+    let _ = fs::create_dir_all(root.join("src-tauri/assets/fonts"));
+    let _ = fs::create_dir_all(root.join("game"));
+
+    let dst = root.join("game/index.html");
+    match &game {
+        Some(g) => {
+            let same = fs::canonicalize(g).ok() == fs::canonicalize(&dst).ok();
+            if !same {
+                if let Err(e) = fs::copy(g, &dst) { eprintln!("  ! copy game: {}", e); std::process::exit(1); }
+            }
+            println!("\n  game: {}", g.display());
+        }
+        None => println!("\n  WARNING: game HTML not found. Put it at game/index.html before building."),
+    }
+
+    if args.iter().any(|a| a == "--build") {
+        if !root.join("src-tauri/gen/android").exists() {
+            if !run("cargo", &["tauri", "android", "init"]) { std::process::exit(1); }
+        }
+        if !run("cargo", &["tauri", "android", "build", "--apk"]) { std::process::exit(1); }
+        println!("\nAPK: src-tauri/gen/android/app/build/outputs/apk/universal/release/");
+    } else {
+        println!("\nNext:");
+        println!("  cargo tauri android init");
+        println!("  cargo tauri android build --apk");
+    }
+    println!("\nDone.");
+}
