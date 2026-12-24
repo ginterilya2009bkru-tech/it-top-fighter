@@ -20,8 +20,6 @@ jobs:
         run: |
           mkdir -p www
           cp game.html www/index.html
-          # если игра использует другие файлы — скопируйте их тоже:
-          # cp itf-setup.rs.html www/
 
       - name: Setup Capacitor
         run: |
